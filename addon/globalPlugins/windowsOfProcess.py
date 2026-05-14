@@ -46,6 +46,27 @@ def _getProcessName(processID):
 	return processName
 
 
+def _removeProcessFromCache(processID):
+	hd.pop(processID, None)
+	while processID in pl:
+		pl.remove(processID)
+
+
+def _collectLiveWindows():
+	liveWindows = []
+	for processID, windows in list(hd.items()):
+		trackedWindows = []
+		for hwnd in list(windows):
+			if winUser.isWindowVisible(hwnd) and winUser.isWindowEnabled(hwnd):
+				trackedWindows.append(hwnd)
+				liveWindows.append(hwnd)
+		if trackedWindows:
+			hd[processID] = trackedWindows
+		else:
+			_removeProcessFromCache(processID)
+	return liveWindows
+
+
 @WNDENUMPROC
 def callback(hwnd, _lParam):
 	global pl, hd
@@ -75,27 +96,34 @@ def switchWindow():
 	if cur_time - prev_time > 2:
 		prev_time = cur_time
 		_clearProcessNameCache()
-		winUser.user32.EnumWindows(callback, pid)
+		winUser.user32.EnumWindows(callback, 0)
 	nextWindow()
 
 
 def nextWindow():
 	global index, fg
-	if len(hd[pid]) > 1:
-		index = (index + 1) % len(hd[pid])
-		if fg.windowHandle == hd[pid][index]:
-			return nextWindow()
+	windows = hd.get(pid)
+	if not windows or len(windows) <= 1:
+		beep(500, 30)
+		return
+	for _ in range(len(windows)):
+		index = (index + 1) % len(windows)
+		window = windows[index]
+		if fg.windowHandle == window:
+			continue
 		if (
-			winUser.isWindowVisible(hd[pid][index])
-			and winUser.isWindowEnabled(hd[pid][index])
-			and winUser.user32.SetForegroundWindow(hd[pid][index])
+			winUser.isWindowVisible(window)
+			and winUser.isWindowEnabled(window)
+			and winUser.user32.SetForegroundWindow(window)
 		):
 			showWindow()
-		else:
-			hd[pid].remove(hd[pid][index])
-			nextWindow()
-	else:
-		beep(500, 30)
+			return
+		windows.remove(window)
+		if not windows:
+			_removeProcessFromCache(pid)
+			break
+		index -= 1
+	beep(500, 30)
 
 
 def switchProcess():
@@ -106,41 +134,48 @@ def switchProcess():
 	if cur_time - prev_time > 2:
 		prev_time = cur_time
 		_clearProcessNameCache()
-		winUser.user32.EnumWindows(callback, pid)
+		winUser.user32.EnumWindows(callback, 0)
 	nextProcess()
 
 
 def nextProcess():
 	global pi
-	if len(pl) > 1:
-		pi = (pi + 1) % len(pl)
-		if pid == pl[pi]:
-			return nextProcess()
-		if not nextProcessWindow(pl[pi]):
-			pl.remove(pl[pi])
-			nextProcess()
-	else:
+	if len(pl) <= 1:
 		beep(600, 30)
+		return
+	for _ in range(len(pl)):
+		pi = (pi + 1) % len(pl)
+		processID = pl[pi]
+		if pid == processID:
+			continue
+		if nextProcessWindow(processID):
+			return
+		_removeProcessFromCache(processID)
+		if len(pl) <= 1:
+			break
+		pi %= len(pl)
+	beep(600, 30)
 
 
 def nextProcessWindow(newPid):
-	try:
-		if hd[newPid][0]:
-			if (
-				winUser.isWindowVisible(hd[newPid][0])
-				and winUser.isWindowEnabled(hd[newPid][0])
-				and winUser.user32.SetForegroundWindow(hd[newPid][0])
-			):
-				showWindow()
-				return True
-			else:
-				hd[newPid].remove(hd[newPid][0])
-				nextProcessWindow(newPid)
-		else:
-			beep(500, 30)
-			return False
-	except Exception:
+	windows = hd.get(newPid)
+	if not windows:
+		beep(500, 30)
 		return False
+	while windows:
+		window = windows[0]
+		if (
+			winUser.isWindowVisible(window)
+			and winUser.isWindowEnabled(window)
+			and winUser.user32.SetForegroundWindow(window)
+		):
+			showWindow()
+			return True
+		windows.pop(0)
+	if not windows:
+		_removeProcessFromCache(newPid)
+	beep(500, 30)
+	return False
 
 
 def showWindow():
@@ -156,20 +191,11 @@ def showWindowsList():
 		return
 	fg = api.getForegroundObject()
 	_clearProcessNameCache()
-	winUser.user32.EnumWindows(callback, pid)
-	hl = []
-	try:
-		for p in hd:
-			for w in hd[p]:
-				if winUser.isWindowVisible(w) and winUser.isWindowEnabled(w):
-					hl.append(w)
-				else:
-					hd[p].remove(w)
-			if len(hd[p]) == 0:
-				del hd[p]
-				pl.remove(p)
-	except Exception:
-		pass
+	winUser.user32.EnumWindows(callback, 0)
+	hl = _collectLiveWindows()
+	if not hl:
+		beep(500, 30)
+		return
 	title = _("{} window， {} process").format(len(hl), len(pl))
 	try:
 		selection = hl.index(fg.windowHandle)
@@ -209,36 +235,39 @@ class windowsListView(wx.Dialog):
 		self.Show()
 
 	def onKillProcess(self, event):
-		wid = winUser.getWindowThreadProcessID(self.hl[self.listBox.GetSelection()])[0]
-		handle = winKernel.kernel32.OpenProcess(1, 0, wid)
-		res = winKernel.kernel32.TerminateProcess(handle, 0)
-		winKernel.kernel32.CloseHandle(handle)
+		selection = self.listBox.GetSelection()
+		if selection < 0 or selection >= len(self.hl):
+			return
+		wid = winUser.getWindowThreadProcessID(self.hl[selection])[0]
+		handle = winKernel.kernel32.OpenProcess(winKernel.PROCESS_TERMINATE, 0, wid)
+		res = False
+		if handle:
+			try:
+				res = bool(winKernel.kernel32.TerminateProcess(handle, 0))
+			finally:
+				winKernel.kernel32.CloseHandle(handle)
 		if res:
 			play("success")
 			self.listBox.Clear()
-			self.hl = []
-			global hd
-			del hd[wid]
-			try:
-				for p in hd:
-					for w in hd[p]:
-						if winUser.isWindowVisible(w) and winUser.isWindowEnabled(w):
-							self.hl.append(w)
-							self.listBox.Append(winUser.getWindowText(w))
-						else:
-							hd[p].remove(w)
-					if len(hd[p]) == 0:
-						del hd[p]
-						pl.remove(p)
-			except Exception:
-				pass
+			_removeProcessFromCache(wid)
+			self.hl = _collectLiveWindows()
+			if not self.hl:
+				global iwl
+				iwl = None
+				self.Destroy()
+				return
+			for window in self.hl:
+				self.listBox.Append(winUser.getWindowText(window))
 			self.listBox.SetFocus()
 			self.listBox.SetSelection(0)
 		else:
 			play("fail")
 
 	def onOk(self, event):
-		winUser.user32.SetForegroundWindow(self.hl[self.listBox.GetSelection()])
+		selection = self.listBox.GetSelection()
+		if selection < 0 or selection >= len(self.hl):
+			return
+		winUser.user32.SetForegroundWindow(self.hl[selection])
 		showWindow()
 		global iwl
 		iwl = None
