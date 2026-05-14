@@ -30,7 +30,7 @@ old_pid = None
 fg = None
 prev_time = 0
 iwl = None
-epl = []
+epl = set()
 processNameCache = {}
 
 
@@ -46,13 +46,14 @@ def _clearProcessNameCache():
 def _getProcessName(processID):
 	processName = processNameCache.get(processID)
 	if processName is None:
-		processName = appModuleHandler.getAppNameFromProcessID(processID, True)
+		processName = appModuleHandler.getAppNameFromProcessID(processID, True).lower()
 		processNameCache[processID] = processName
 	return processName
 
 
 def _removeProcessFromCache(processID):
 	hd.pop(processID, None)
+	processNameCache.pop(processID, None)
 	while processID in pl:
 		pl.remove(processID)
 
@@ -61,12 +62,36 @@ def _isWindowMinimized(window):
 	return bool(winUser.getWindowStyle(window) & WS_MINIMIZE)
 
 
-def _activateWindow(window):
-	if not (winUser.isWindowVisible(window) and winUser.isWindowEnabled(window)):
+def _isLiveWindowForProcess(window, processID):
+	if winUser.getWindowThreadProcessID(window)[0] != processID:
+		return False
+	return winUser.isWindowVisible(window) and winUser.isWindowEnabled(window)
+
+
+def _getTrackedProcessIDForWindow(window):
+	for processID, windows in hd.items():
+		if window in windows:
+			return processID
+	return None
+
+
+def _activateWindow(window, processID=None):
+	if processID is None:
+		if not (winUser.isWindowVisible(window) and winUser.isWindowEnabled(window)):
+			return False
+	elif not _isLiveWindowForProcess(window, processID):
 		return False
 	if _isWindowMinimized(window):
 		user32.ShowWindow(window, SW_RESTORE)
 	return bool(user32.SetForegroundWindow(window))
+
+
+def _refreshWindowCache():
+	global pl, hd
+	pl = []
+	hd = {}
+	_clearProcessNameCache()
+	user32.EnumWindows(callback, 0)
 
 
 def _collectLiveWindows():
@@ -74,7 +99,7 @@ def _collectLiveWindows():
 	for processID, windows in list(hd.items()):
 		trackedWindows = []
 		for hwnd in list(windows):
-			if winUser.isWindowVisible(hwnd) and winUser.isWindowEnabled(hwnd):
+			if _isLiveWindowForProcess(hwnd, processID):
 				trackedWindows.append(hwnd)
 				liveWindows.append(hwnd)
 		if trackedWindows:
@@ -90,14 +115,16 @@ def callback(hwnd, _lParam):
 	if winUser.isWindowVisible(hwnd) and winUser.isWindowEnabled(hwnd):
 		wid = winUser.getWindowThreadProcessID(hwnd)[0]
 		processName = _getProcessName(wid)
-		if processName not in epl and wid not in pl:
+		if not processName or processName in epl:
+			return True
+		if wid not in hd:
 			pl.append(wid)
 			hd[wid] = []
 		if processName == "explorer.exe":
 			if winUser.getWindowText(hwnd) and hwnd not in hd[wid]:
 				hd[wid].append(hwnd)
 			return True
-		if wid in pl and hwnd not in hd[wid]:
+		if hwnd not in hd[wid]:
 			hd[wid].append(hwnd)
 	return True
 
@@ -112,8 +139,7 @@ def switchWindow():
 	cur_time = time.time()
 	if cur_time - prev_time > 2:
 		prev_time = cur_time
-		_clearProcessNameCache()
-		user32.EnumWindows(callback, 0)
+		_refreshWindowCache()
 	nextWindow()
 
 
@@ -128,9 +154,9 @@ def nextWindow():
 		window = windows[index]
 		if fg.windowHandle == window:
 			continue
-		if _activateWindow(window):
+		if _activateWindow(window, pid):
 			return
-		windows.remove(window)
+		windows.pop(index)
 		if not windows:
 			_removeProcessFromCache(pid)
 			break
@@ -145,8 +171,7 @@ def switchProcess():
 	cur_time = time.time()
 	if cur_time - prev_time > 2:
 		prev_time = cur_time
-		_clearProcessNameCache()
-		user32.EnumWindows(callback, 0)
+		_refreshWindowCache()
 	nextProcess()
 
 
@@ -176,7 +201,7 @@ def nextProcessWindow(newPid):
 		return False
 	while windows:
 		window = windows[0]
-		if _activateWindow(window):
+		if _activateWindow(window, newPid):
 			return True
 		windows.pop(0)
 	if not windows:
@@ -190,8 +215,7 @@ def showWindowsList():
 	if iwl:
 		return
 	fg = api.getForegroundObject()
-	_clearProcessNameCache()
-	user32.EnumWindows(callback, 0)
+	_refreshWindowCache()
 	hl = _collectLiveWindows()
 	if not hl:
 		beep(500, 30)
@@ -199,7 +223,7 @@ def showWindowsList():
 	title = _("{} window， {} process").format(len(hl), len(pl))
 	try:
 		selection = hl.index(fg.windowHandle)
-	except Exception:
+	except ValueError:
 		selection = 0
 	iwl = windowsListView(title, hl, selection)
 
@@ -267,7 +291,9 @@ class windowsListView(DpiScalingHelperMixinWithoutInit, wx.Dialog):
 		selection = self.listBox.GetSelection()
 		if selection < 0 or selection >= len(self.hl):
 			return
-		if not _activateWindow(self.hl[selection]):
+		window = self.hl[selection]
+		processID = _getTrackedProcessIDForWindow(window)
+		if processID is None or not _activateWindow(window, processID):
 			beep(500, 30)
 			return
 		global iwl
@@ -291,7 +317,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		path = os.path.join(os.path.dirname(__file__), "epl.txt")
 		with open(path, "r", encoding="utf-8") as f:
 			global epl
-			epl = f.read().split("\n")
+			epl = {line.strip().lower() for line in f if line.strip()}
 
 	def script_switchWindow(self, gesture):
 		switchWindow()
