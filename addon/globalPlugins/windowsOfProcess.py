@@ -8,7 +8,6 @@ import wx
 import gui
 import time
 import os
-import winKernel
 import winsound
 import addonHandler
 from gui.dpiScalingHelper import DpiScalingHelperMixinWithoutInit
@@ -19,6 +18,7 @@ from tones import beep
 addonHandler.initTranslation()
 
 SW_RESTORE = 9
+WM_CLOSE = 0x0010
 WS_MINIMIZE = 0x20000000
 
 pl = []
@@ -236,16 +236,17 @@ class windowsListView(DpiScalingHelperMixinWithoutInit, wx.Dialog):
 		mainSizer.Add(self.st, 0, wx.ALL, 10)
 		self.listBox = wx.ListBox(self, -1, size=self.scaleSize((500, 250)))
 		mainSizer.Add(self.listBox, 1, wx.ALL | wx.EXPAND, 10)
+		self._refreshTimer = None
 		self.hl = hl
 		for w in self.hl:
 			self.listBox.Append(winUser.getWindowText(w))
-		b_killProcess = wx.Button(self, -1, _("&Kill the window of process"))
-		mainSizer.Add(b_killProcess, 0, wx.ALL | wx.CENTER | wx.EXPAND, 10)
+		closeWindowButton = wx.Button(self, -1, _("&Close window"))
+		mainSizer.Add(closeWindowButton, 0, wx.ALL | wx.CENTER | wx.EXPAND, 10)
 		mainSizer.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.ALL | wx.CENTER, 10)
 		self.SetSizer(mainSizer)
 		mainSizer.Fit(self)
 		self.SetMinSize(self.scaleSize((500, 350)))
-		b_killProcess.Bind(wx.EVT_BUTTON, self.onKillProcess)
+		closeWindowButton.Bind(wx.EVT_BUTTON, self.onCloseWindow)
 		self.Bind(wx.EVT_BUTTON, self.onOk, id=wx.ID_OK)
 		self.Bind(wx.EVT_BUTTON, self.onCancel, id=wx.ID_CANCEL)
 		self.Bind(wx.EVT_CLOSE, self.onClose)
@@ -258,34 +259,42 @@ class windowsListView(DpiScalingHelperMixinWithoutInit, wx.Dialog):
 		self.Raise()
 		self.Show()
 
-	def onKillProcess(self, event):
+	def _refreshWindowList(self):
+		self._refreshTimer = None
+		_refreshWindowCache()
+		self.hl = _collectLiveWindows()
+		if not self.hl:
+			self.Close()
+			return
+		self.listBox.Clear()
+		for window in self.hl:
+			self.listBox.Append(winUser.getWindowText(window))
+		self.listBox.SetFocus()
+		self.listBox.SetSelection(0)
+
+	def _scheduleWindowListRefresh(self):
+		if self._refreshTimer:
+			self._refreshTimer.Stop()
+		self._refreshTimer = wx.CallLater(300, self._refreshWindowList)
+
+	def onCloseWindow(self, event):
 		selection = self.listBox.GetSelection()
 		if selection < 0 or selection >= len(self.hl):
 			return
-		wid = winUser.getWindowThreadProcessID(self.hl[selection])[0]
-		handle = winKernel.kernel32.OpenProcess(winKernel.PROCESS_TERMINATE, 0, wid)
-		res = False
-		if handle:
-			try:
-				res = bool(winKernel.kernel32.TerminateProcess(handle, 0))
-			finally:
-				winKernel.kernel32.CloseHandle(handle)
-		if res:
-			play("success")
-			self.listBox.Clear()
-			_removeProcessFromCache(wid)
-			self.hl = _collectLiveWindows()
-			if not self.hl:
-				global iwl
-				iwl = None
-				self.Destroy()
-				return
-			for window in self.hl:
-				self.listBox.Append(winUser.getWindowText(window))
-			self.listBox.SetFocus()
-			self.listBox.SetSelection(0)
-		else:
+		window = self.hl[selection]
+		processID = _getTrackedProcessIDForWindow(window)
+		if processID is None or not _isLiveWindowForProcess(window, processID):
 			play("fail")
+			self._refreshWindowList()
+			return
+		try:
+			winUser.PostMessage(window, WM_CLOSE, 0, 0)
+		except OSError:
+			play("fail")
+			self._refreshWindowList()
+			return
+		play("success")
+		self._scheduleWindowListRefresh()
 
 	def onOk(self, event):
 		selection = self.listBox.GetSelection()
@@ -295,6 +304,7 @@ class windowsListView(DpiScalingHelperMixinWithoutInit, wx.Dialog):
 		processID = _getTrackedProcessIDForWindow(window)
 		if processID is None or not _activateWindow(window, processID):
 			beep(500, 30)
+			self._refreshWindowList()
 			return
 		global iwl
 		iwl = None
@@ -306,6 +316,9 @@ class windowsListView(DpiScalingHelperMixinWithoutInit, wx.Dialog):
 	def onClose(self, evt):
 		global iwl
 		iwl = None
+		if self._refreshTimer:
+			self._refreshTimer.Stop()
+			self._refreshTimer = None
 		self.Destroy()
 
 
