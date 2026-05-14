@@ -11,6 +11,7 @@ import os
 import winKernel
 import winsound
 import addonHandler
+from gui.dpiScalingHelper import DpiScalingHelperMixinWithoutInit
 from winBindings.user32 import WNDENUMPROC
 from tones import beep
 
@@ -204,34 +205,34 @@ def showWindowsList():
 	iwl = windowsListView(title, hl, selection)
 
 
-class windowsListView(wx.Dialog):
+class windowsListView(DpiScalingHelperMixinWithoutInit, wx.Dialog):
 	def __init__(self, title, hl, selection):
 		super(windowsListView, self).__init__(gui.mainFrame, title=title)
-		listBoxSizer = wx.BoxSizer(wx.VERTICAL)
+		mainSizer = wx.BoxSizer(wx.VERTICAL)
 		self.st = wx.StaticText(self, -1, _("Window"))
-		listBoxSizer.Add(self.st, 1, wx.ALL, 10)
-		self.listBox = wx.ListBox(self, -1)
-		listBoxSizer.Add(self.listBox, 0, wx.ALL | wx.EXPAND, 10)
-		self.SetSizer(listBoxSizer)
-		listBoxSizer.Fit(self)
+		mainSizer.Add(self.st, 0, wx.ALL, 10)
+		self.listBox = wx.ListBox(self, -1, size=self.scaleSize((500, 250)))
+		mainSizer.Add(self.listBox, 1, wx.ALL | wx.EXPAND, 10)
 		self.hl = hl
 		for w in self.hl:
 			self.listBox.Append(winUser.getWindowText(w))
-		buttonsSizer = wx.BoxSizer(wx.VERTICAL)
 		b_killProcess = wx.Button(self, -1, _("&Kill the window of process"))
-		buttonsSizer.Add(b_killProcess, 0, wx.ALL | wx.CENTER | wx.EXPAND, 10)
-		buttonsSizer.Add(self.CreateButtonSizer(wx.OK), wx.ALL | wx.CENTER | wx.EXPAND, 10)
-		buttonsSizer.Add(self.CreateButtonSizer(wx.CANCEL), wx.ALL | wx.CENTER | wx.EXPAND, 10)
-		self.SetSizer(buttonsSizer)
-		buttonsSizer.Fit(self)
+		mainSizer.Add(b_killProcess, 0, wx.ALL | wx.CENTER | wx.EXPAND, 10)
+		mainSizer.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.ALL | wx.CENTER, 10)
+		self.SetSizer(mainSizer)
+		mainSizer.Fit(self)
+		self.SetMinSize(self.scaleSize((500, 350)))
 		b_killProcess.Bind(wx.EVT_BUTTON, self.onKillProcess)
 		self.Bind(wx.EVT_BUTTON, self.onOk, id=wx.ID_OK)
 		self.Bind(wx.EVT_BUTTON, self.onCancel, id=wx.ID_CANCEL)
+		self.Bind(wx.EVT_CLOSE, self.onClose)
+		self.SetAffirmativeId(wx.ID_OK)
+		self.SetEscapeId(wx.ID_CANCEL)
 		self.listBox.SetFocus()
-		self.listBox.SetSelection(selection)
+		if self.hl:
+			self.listBox.SetSelection(max(0, min(selection, len(self.hl) - 1)))
 		self.CenterOnScreen()
 		self.Raise()
-		self.Maximize()
 		self.Show()
 
 	def onKillProcess(self, event):
@@ -274,6 +275,9 @@ class windowsListView(wx.Dialog):
 		self.Close()
 
 	def onCancel(self, evt):
+		self.Close()
+
+	def onClose(self, evt):
 		global iwl
 		iwl = None
 		self.Destroy()

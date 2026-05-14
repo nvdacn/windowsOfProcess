@@ -14,6 +14,6 @@ This is a addon for the NVDA screen reader that allows you to quickly switch bet
 
 ## Compatibility
 
-- Version: 2023.3.2
+- Version: 2026.4.30
 - Author: ChenFu
-- Compatible with: NVDA2021.1 to 2023.1
+- Compatible with: NVDA 2026.1.0

@@ -1,3 +1,3 @@
 ### 2026.4.30
 
-Bump version, compatible with NVDA 2026.1.0.
+Fix window switching, dialog cleanup, and raise the minimum NVDA version to 2026.1.0.

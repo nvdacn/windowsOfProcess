@@ -28,7 +28,7 @@ addon_info = AddonInfo(
 	# Translators: what's new content for the add-on version to be shown in the add-on store
 	addon_changelog=_("""### 2026.4.30
 
-Bump version, compatible with NVDA 2026.1.0."""),
+Fix window switching, dialog cleanup, and set the minimum NVDA version to 2026.1.0."""),
 	# Author(s)
 	addon_author="沉浮 <394434124@qq.com>",
 	# URL for the add-on documentation support
@@ -38,7 +38,7 @@ Bump version, compatible with NVDA 2026.1.0."""),
 	# Documentation file name
 	addon_docFileName="readme.html",
 	# Minimum NVDA version supported (e.g. "2019.3.0", minor version is optional)
-	addon_minimumNVDAVersion="2023.1.0",
+	addon_minimumNVDAVersion="2026.1.0",
 	# Last NVDA version supported/tested (e.g. "2024.4.0", ideally more recent than minimum version)
 	addon_lastTestedNVDAVersion="2026.1.0",
 	# Add-on update channel (default is None, denoting stable releases,
