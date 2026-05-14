@@ -12,10 +12,14 @@ import winKernel
 import winsound
 import addonHandler
 from gui.dpiScalingHelper import DpiScalingHelperMixinWithoutInit
+from winBindings import user32
 from winBindings.user32 import WNDENUMPROC
 from tones import beep
 
 addonHandler.initTranslation()
+
+SW_RESTORE = 9
+WS_MINIMIZE = 0x20000000
 
 pl = []
 pi = 0
@@ -51,6 +55,18 @@ def _removeProcessFromCache(processID):
 	hd.pop(processID, None)
 	while processID in pl:
 		pl.remove(processID)
+
+
+def _isWindowMinimized(window):
+	return bool(winUser.getWindowStyle(window) & WS_MINIMIZE)
+
+
+def _activateWindow(window):
+	if not (winUser.isWindowVisible(window) and winUser.isWindowEnabled(window)):
+		return False
+	if _isWindowMinimized(window):
+		user32.ShowWindow(window, SW_RESTORE)
+	return bool(user32.SetForegroundWindow(window))
 
 
 def _collectLiveWindows():
@@ -97,7 +113,7 @@ def switchWindow():
 	if cur_time - prev_time > 2:
 		prev_time = cur_time
 		_clearProcessNameCache()
-		winUser.user32.EnumWindows(callback, 0)
+		user32.EnumWindows(callback, 0)
 	nextWindow()
 
 
@@ -112,12 +128,7 @@ def nextWindow():
 		window = windows[index]
 		if fg.windowHandle == window:
 			continue
-		if (
-			winUser.isWindowVisible(window)
-			and winUser.isWindowEnabled(window)
-			and winUser.user32.SetForegroundWindow(window)
-		):
-			showWindow()
+		if _activateWindow(window):
 			return
 		windows.remove(window)
 		if not windows:
@@ -135,7 +146,7 @@ def switchProcess():
 	if cur_time - prev_time > 2:
 		prev_time = cur_time
 		_clearProcessNameCache()
-		winUser.user32.EnumWindows(callback, 0)
+		user32.EnumWindows(callback, 0)
 	nextProcess()
 
 
@@ -165,12 +176,7 @@ def nextProcessWindow(newPid):
 		return False
 	while windows:
 		window = windows[0]
-		if (
-			winUser.isWindowVisible(window)
-			and winUser.isWindowEnabled(window)
-			and winUser.user32.SetForegroundWindow(window)
-		):
-			showWindow()
+		if _activateWindow(window):
 			return True
 		windows.pop(0)
 	if not windows:
@@ -179,20 +185,13 @@ def nextProcessWindow(newPid):
 	return False
 
 
-def showWindow():
-	wx.CallAfter(winUser.keybd_event, 92, 0, 1, 0)
-	wx.CallAfter(winUser.keybd_event, 38, 0, 1, 0)
-	wx.CallAfter(winUser.keybd_event, 38, 0, 3, 0)
-	wx.CallAfter(winUser.keybd_event, 92, 0, 3, 0)
-
-
 def showWindowsList():
 	global iwl
 	if iwl:
 		return
 	fg = api.getForegroundObject()
 	_clearProcessNameCache()
-	winUser.user32.EnumWindows(callback, 0)
+	user32.EnumWindows(callback, 0)
 	hl = _collectLiveWindows()
 	if not hl:
 		beep(500, 30)
@@ -268,8 +267,9 @@ class windowsListView(DpiScalingHelperMixinWithoutInit, wx.Dialog):
 		selection = self.listBox.GetSelection()
 		if selection < 0 or selection >= len(self.hl):
 			return
-		winUser.user32.SetForegroundWindow(self.hl[selection])
-		showWindow()
+		if not _activateWindow(self.hl[selection]):
+			beep(500, 30)
+			return
 		global iwl
 		iwl = None
 		self.Close()
