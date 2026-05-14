@@ -11,7 +11,7 @@ import os
 import winKernel
 import winsound
 import addonHandler
-from ctypes import WINFUNCTYPE, c_int, c_void_p
+from winBindings.user32 import WNDENUMPROC
 from tones import beep
 
 addonHandler.initTranslation()
@@ -26,6 +26,7 @@ fg = None
 prev_time = 0
 iwl = None
 epl = []
+processNameCache = {}
 
 
 def play(string):
@@ -33,15 +34,24 @@ def play(string):
 	winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
 
 
-Callback = WINFUNCTYPE(c_int, c_int, c_void_p)
+def _clearProcessNameCache():
+	processNameCache.clear()
 
 
-@Callback
-def callback(hwnd, pid):
+def _getProcessName(processID):
+	processName = processNameCache.get(processID)
+	if processName is None:
+		processName = appModuleHandler.getAppNameFromProcessID(processID, True)
+		processNameCache[processID] = processName
+	return processName
+
+
+@WNDENUMPROC
+def callback(hwnd, _lParam):
 	global pl, hd
 	if winUser.isWindowVisible(hwnd) and winUser.isWindowEnabled(hwnd):
 		wid = winUser.getWindowThreadProcessID(hwnd)[0]
-		processName = appModuleHandler.getAppNameFromProcessID(wid, True)
+		processName = _getProcessName(wid)
 		if processName not in epl and wid not in pl:
 			pl.append(wid)
 			hd[wid] = []
@@ -64,6 +74,7 @@ def switchWindow():
 	cur_time = time.time()
 	if cur_time - prev_time > 2:
 		prev_time = cur_time
+		_clearProcessNameCache()
 		winUser.user32.EnumWindows(callback, pid)
 	nextWindow()
 
@@ -94,6 +105,7 @@ def switchProcess():
 	cur_time = time.time()
 	if cur_time - prev_time > 2:
 		prev_time = cur_time
+		_clearProcessNameCache()
 		winUser.user32.EnumWindows(callback, pid)
 	nextProcess()
 
@@ -143,6 +155,7 @@ def showWindowsList():
 	if iwl:
 		return
 	fg = api.getForegroundObject()
+	_clearProcessNameCache()
 	winUser.user32.EnumWindows(callback, pid)
 	hl = []
 	try:
