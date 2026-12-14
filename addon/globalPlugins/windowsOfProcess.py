@@ -1,250 +1,198 @@
-# -*- coding:utf-8 -*-
+"""Switch between top-level windows in a stable order, grouped by process."""
 
-import globalPluginHandler
-import api
-import winUser
-import appModuleHandler
-import wx
-import gui
-import time
+from ctypes import WINFUNCTYPE, byref, c_int, c_long, c_void_p, sizeof, windll
+from ctypes.wintypes import BOOL, DWORD, HWND
 import os
-import winsound
+
 import addonHandler
+import appModuleHandler
+import globalPluginHandler
+import gui
 from gui.dpiScalingHelper import DpiScalingHelperMixinWithoutInit
+from inputCore import InputGesture
+from logHandler import log
+import nvwave
+from scriptHandler import script
+from tones import beep
 from winBindings import user32
 from winBindings.user32 import WNDENUMPROC
-from tones import beep
+import winUser
+import wx
 
 addonHandler.initTranslation()
 
 SW_RESTORE = 9
 WM_CLOSE = 0x0010
 WS_MINIMIZE = 0x20000000
+DWMWA_CLOAKED = 14
 
-pl = []
-pi = 0
-hd = {}
-index = 0
-pid = None
-old_pid = None
-fg = None
-prev_time = 0
-iwl = None
-epl = set()
-processNameCache = {}
+# NVDA's winBindings does not yet expose these functions.
+ShowWindowAsync = WINFUNCTYPE(BOOL, HWND, c_int)(("ShowWindowAsync", user32.dll))
+DwmGetWindowAttribute = WINFUNCTYPE(c_long, HWND, DWORD, c_void_p, DWORD)(
+	("DwmGetWindowAttribute", windll.dwmapi),
+)
 
-
-def play(string):
-	path = os.path.join(os.path.dirname(__file__), string + ".wav")
-	winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+_windowsByProcess: dict[int, list[int]] = {}
+_excludedProcesses: set[str] = set()
+_windowList: "WindowsListView | None" = None
 
 
-def _clearProcessNameCache():
-	processNameCache.clear()
+def play(name: str) -> None:
+	"""Play an add-on sound without blocking NVDA."""
+	path = os.path.join(os.path.dirname(__file__), name + ".wav")
+	nvwave.playWaveFile(path)
 
 
-def _getProcessName(processID):
-	processName = processNameCache.get(processID)
-	if processName is None:
-		processName = appModuleHandler.getAppNameFromProcessID(processID, True).lower()
-		processNameCache[processID] = processName
-	return processName
-
-
-def _removeProcessFromCache(processID):
-	hd.pop(processID, None)
-	processNameCache.pop(processID, None)
-	while processID in pl:
-		pl.remove(processID)
-
-
-def _isWindowMinimized(window):
-	return bool(winUser.getWindowStyle(window) & WS_MINIMIZE)
-
-
-def _isLiveWindowForProcess(window, processID):
-	if winUser.getWindowThreadProcessID(window)[0] != processID:
+def _isSwitchableWindow(window: int) -> bool:
+	if not (winUser.isWindowVisible(window) and winUser.isWindowEnabled(window)):
 		return False
-	return winUser.isWindowVisible(window) and winUser.isWindowEnabled(window)
-
-
-def _getTrackedProcessIDForWindow(window):
-	for processID, windows in hd.items():
-		if window in windows:
-			return processID
-	return None
-
-
-def _activateWindow(window, processID=None):
-	if processID is None:
-		if not (winUser.isWindowVisible(window) and winUser.isWindowEnabled(window)):
-			return False
-	elif not _isLiveWindowForProcess(window, processID):
+	if winUser.getExtendedWindowStyle(window) & winUser.WS_EX_NOACTIVATE:
 		return False
-	if _isWindowMinimized(window):
-		user32.ShowWindow(window, SW_RESTORE)
-	return bool(user32.SetForegroundWindow(window))
+	cloaked = DWORD()
+	result = DwmGetWindowAttribute(window, DWMWA_CLOAKED, byref(cloaked), sizeof(cloaked))
+	return result != 0 or not cloaked.value
 
 
-def _refreshWindowCache():
-	global pl, hd
-	pl = []
-	hd = {}
-	_clearProcessNameCache()
-	user32.EnumWindows(callback, 0)
+def _isLiveWindowForProcess(window: int, processID: int) -> bool:
+	return (
+		bool(processID)
+		and winUser.getWindowThreadProcessID(window)[0] == processID
+		and _isSwitchableWindow(window)
+	)
 
 
-def _collectLiveWindows():
-	liveWindows = []
-	for processID, windows in list(hd.items()):
-		trackedWindows = []
-		for hwnd in list(windows):
-			if _isLiveWindowForProcess(hwnd, processID):
-				trackedWindows.append(hwnd)
-				liveWindows.append(hwnd)
-		if trackedWindows:
-			hd[processID] = trackedWindows
-		else:
-			_removeProcessFromCache(processID)
-	return liveWindows
-
-
-@WNDENUMPROC
-def callback(hwnd, _lParam):
-	global pl, hd
-	if winUser.isWindowVisible(hwnd) and winUser.isWindowEnabled(hwnd):
-		wid = winUser.getWindowThreadProcessID(hwnd)[0]
-		processName = _getProcessName(wid)
-		if not processName or processName in epl:
-			return True
-		if wid not in hd:
-			pl.append(wid)
-			hd[wid] = []
-		if processName == "explorer.exe":
-			if winUser.getWindowText(hwnd) and hwnd not in hd[wid]:
-				hd[wid].append(hwnd)
-			return True
-		if hwnd not in hd[wid]:
-			hd[wid].append(hwnd)
+def _activateWindow(window: int, processID: int) -> bool:
+	if not _isLiveWindowForProcess(window, processID) or not user32.SetForegroundWindow(window):
+		return False
+	if winUser.getWindowStyle(window) & WS_MINIMIZE:
+		# Restoring another application's window must not block NVDA if it hangs.
+		return bool(ShowWindowAsync(window, SW_RESTORE))
 	return True
 
 
-def switchWindow():
-	global pid, index, old_pid, fg, prev_time
-	fg = api.getForegroundObject()
-	pid = fg.processID
-	if old_pid != pid:
-		old_pid = pid
-		index = 0
-	cur_time = time.time()
-	if cur_time - prev_time > 2:
-		prev_time = cur_time
-		_refreshWindowCache()
-	nextWindow()
+def _refreshWindowCache() -> bool:
+	"""Refresh live windows while preserving the existing cycle order."""
+	windowsByProcess: dict[int, list[int]] = {}
+	processNames: dict[int, str] = {}
+	windowHandles: list[int] = []
 
+	@WNDENUMPROC
+	def callback(window: int, _lParam: int) -> bool:
+		windowHandles.append(window)
+		return True
 
-def nextWindow():
-	global index, fg
-	windows = hd.get(pid)
-	if not windows or len(windows) <= 1:
-		beep(500, 30)
-		return
-	for _ in range(len(windows)):
-		index = (index + 1) % len(windows)
-		window = windows[index]
-		if fg.windowHandle == window:
+	if not user32.EnumWindows(callback, 0):
+		log.debugWarning("Unable to enumerate top-level windows")
+		return False
+	# Keep Python queries outside the ctypes callback so their exceptions can propagate.
+	for window in windowHandles:
+		if _windowList is not None and window == _windowList.Handle:
 			continue
-		if _activateWindow(window, pid):
-			return
-		windows.pop(index)
-		if not windows:
-			_removeProcessFromCache(pid)
-			break
-		index -= 1
+		if not _isSwitchableWindow(window):
+			continue
+		processID = winUser.getWindowThreadProcessID(window)[0]
+		if not processID:
+			continue
+		if processID not in processNames:
+			processNames[processID] = appModuleHandler.getAppNameFromProcessID(processID, True).lower()
+		processName = processNames[processID]
+		if not processName or processName in _excludedProcesses:
+			continue
+		if processName == "explorer.exe" and not winUser.getWindowText(window):
+			continue
+		windowsByProcess.setdefault(processID, []).append(window)
+	for processID in list(_windowsByProcess):
+		if processID not in windowsByProcess:
+			del _windowsByProcess[processID]
+	for processID, windows in windowsByProcess.items():
+		previousWindows = _windowsByProcess.get(processID, [])
+		_windowsByProcess[processID] = [window for window in previousWindows if window in windows]
+		_windowsByProcess[processID].extend(window for window in windows if window not in previousWindows)
+	return True
+
+
+def switchWindow() -> None:
+	"""Activate the next window belonging to the foreground process."""
+	foreground = winUser.getForegroundWindow()
+	processID = winUser.getWindowThreadProcessID(foreground)[0]
+	if _refreshWindowCache():
+		windows = _windowsByProcess.get(processID, [])
+		try:
+			start = windows.index(foreground) + 1
+		except ValueError:
+			start = 0
+		for window in windows[start:] + windows[:start]:
+			if window != foreground and _activateWindow(window, processID):
+				return
 	beep(500, 30)
 
 
-def switchProcess():
-	global pid, fg, prev_time
-	fg = api.getForegroundObject()
-	pid = fg.processID
-	cur_time = time.time()
-	if cur_time - prev_time > 2:
-		prev_time = cur_time
-		_refreshWindowCache()
-	nextProcess()
-
-
-def nextProcess():
-	global pi
-	if len(pl) <= 1:
-		beep(600, 30)
-		return
-	for _ in range(len(pl)):
-		pi = (pi + 1) % len(pl)
-		processID = pl[pi]
-		if pid == processID:
-			continue
-		if nextProcessWindow(processID):
-			return
-		_removeProcessFromCache(processID)
-		if len(pl) <= 1:
-			break
-		pi %= len(pl)
+def switchProcess() -> None:
+	"""Activate the next process's first available window."""
+	foreground = winUser.getForegroundWindow()
+	processID = winUser.getWindowThreadProcessID(foreground)[0]
+	if _refreshWindowCache():
+		processes = list(_windowsByProcess)
+		try:
+			start = processes.index(processID) + 1
+		except ValueError:
+			start = 0
+		for nextProcessID in processes[start:] + processes[:start]:
+			if nextProcessID == processID:
+				continue
+			for window in _windowsByProcess[nextProcessID]:
+				if _activateWindow(window, nextProcessID):
+					return
 	beep(600, 30)
 
 
-def nextProcessWindow(newPid):
-	windows = hd.get(newPid)
-	if not windows:
-		beep(500, 30)
-		return False
-	while windows:
-		window = windows[0]
-		if _activateWindow(window, newPid):
-			return True
-		windows.pop(0)
-	if not windows:
-		_removeProcessFromCache(newPid)
-	beep(500, 30)
-	return False
+def _getWindowList() -> list[tuple[int, int]] | None:
+	if not _refreshWindowCache():
+		return None
+	return [(window, processID) for processID, windows in _windowsByProcess.items() for window in windows]
 
 
-def showWindowsList():
-	global iwl
-	if iwl:
+def showWindowsList() -> None:
+	"""Show the available windows with their process identities retained."""
+	global _windowList
+	if _windowList is not None:
+		_windowList._refreshWindowList()
+		if _windowList is not None:
+			_windowList.Raise()
 		return
-	fg = api.getForegroundObject()
-	_refreshWindowCache()
-	hl = _collectLiveWindows()
-	if not hl:
+	foreground = winUser.getForegroundWindow()
+	windows = _getWindowList()
+	if not windows:
 		beep(500, 30)
 		return
-	title = _("{} window， {} process").format(len(hl), len(pl))
+	selection = next((index for index, (window, _) in enumerate(windows) if window == foreground), 0)
+	gui.mainFrame.prePopup()
 	try:
-		selection = hl.index(fg.windowHandle)
-	except ValueError:
-		selection = 0
-	iwl = windowsListView(title, hl, selection)
+		_windowList = WindowsListView(windows, selection)
+		_windowList.Show()
+	finally:
+		gui.mainFrame.postPopup()
 
 
-class windowsListView(DpiScalingHelperMixinWithoutInit, wx.Dialog):
-	def __init__(self, title, hl, selection):
-		super(windowsListView, self).__init__(gui.mainFrame, title=title)
+class WindowsListView(DpiScalingHelperMixinWithoutInit, wx.Dialog):
+	"""A modeless window list supporting activation and graceful close requests."""
+
+	def __init__(self, windows: list[tuple[int, int]], selection: int) -> None:
+		super().__init__(gui.mainFrame)
 		mainSizer = wx.BoxSizer(wx.VERTICAL)
-		self.st = wx.StaticText(self, -1, _("Window"))
-		mainSizer.Add(self.st, 0, wx.ALL, 10)
+		# Translators: Label for the list of available windows.
+		windowLabel = wx.StaticText(self, -1, _("Window"))
+		mainSizer.Add(windowLabel, 0, wx.ALL, 10)
 		self.listBox = wx.ListBox(self, -1, size=self.scaleSize((500, 250)))
 		mainSizer.Add(self.listBox, 1, wx.ALL | wx.EXPAND, 10)
-		self._refreshTimer = None
-		self.hl = hl
-		for w in self.hl:
-			self.listBox.Append(winUser.getWindowText(w))
+		self._refreshTimer: wx.CallLater | None = None
+		self.windows = windows
+		self._populateWindowList(selection)
+		# Translators: Request that the selected window close normally.
 		closeWindowButton = wx.Button(self, -1, _("&Close window"))
-		mainSizer.Add(closeWindowButton, 0, wx.ALL | wx.CENTER | wx.EXPAND, 10)
-		mainSizer.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.ALL | wx.CENTER, 10)
-		self.SetSizer(mainSizer)
-		mainSizer.Fit(self)
+		mainSizer.Add(closeWindowButton, 0, wx.ALL | wx.EXPAND, 10)
+		mainSizer.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.ALL | wx.ALIGN_CENTER_HORIZONTAL, 10)
+		self.SetSizerAndFit(mainSizer)
 		self.SetMinSize(self.scaleSize((500, 350)))
 		closeWindowButton.Bind(wx.EVT_BUTTON, self.onCloseWindow)
 		self.Bind(wx.EVT_BUTTON, self.onOk, id=wx.ID_OK)
@@ -253,102 +201,120 @@ class windowsListView(DpiScalingHelperMixinWithoutInit, wx.Dialog):
 		self.SetAffirmativeId(wx.ID_OK)
 		self.SetEscapeId(wx.ID_CANCEL)
 		self.listBox.SetFocus()
-		if self.hl:
-			self.listBox.SetSelection(max(0, min(selection, len(self.hl) - 1)))
 		self.CenterOnScreen()
-		self.Raise()
-		self.Show()
 
-	def _refreshWindowList(self):
-		self._refreshTimer = None
-		_refreshWindowCache()
-		self.hl = _collectLiveWindows()
-		if not self.hl:
+	def _populateWindowList(self, selection: int) -> None:
+		self.SetTitle(
+			# Translators: Window list title, giving the number of windows and processes.
+			_("{} window， {} process").format(len(self.windows), len({pid for _, pid in self.windows})),
+		)
+		self.listBox.Set([winUser.getWindowText(window) for window, _ in self.windows])
+		if self.windows:
+			self.listBox.SetSelection(min(selection, len(self.windows) - 1))
+
+	def _refreshWindowList(self) -> None:
+		if self._refreshTimer is not None:
+			self._refreshTimer.Stop()
+			self._refreshTimer = None
+		selection = max(0, self.listBox.GetSelection())
+		selectedWindow = self.windows[selection] if selection < len(self.windows) else None
+		windows = _getWindowList()
+		if windows is None:
+			beep(500, 30)
+			return
+		self.windows = windows
+		if not self.windows:
 			self.Close()
 			return
-		self.listBox.Clear()
-		for window in self.hl:
-			self.listBox.Append(winUser.getWindowText(window))
-		self.listBox.SetFocus()
-		self.listBox.SetSelection(0)
+		if selectedWindow in self.windows:
+			selection = self.windows.index(selectedWindow)
+		self._populateWindowList(selection)
 
-	def _scheduleWindowListRefresh(self):
-		if self._refreshTimer:
+	def _scheduleWindowListRefresh(self) -> None:
+		if self._refreshTimer is not None:
 			self._refreshTimer.Stop()
 		self._refreshTimer = wx.CallLater(300, self._refreshWindowList)
 
-	def onCloseWindow(self, event):
+	def onCloseWindow(self, event: wx.CommandEvent) -> None:
 		selection = self.listBox.GetSelection()
-		if selection < 0 or selection >= len(self.hl):
+		if not 0 <= selection < len(self.windows):
 			return
-		window = self.hl[selection]
-		processID = _getTrackedProcessIDForWindow(window)
-		if processID is None or not _isLiveWindowForProcess(window, processID):
-			play("fail")
+		window, processID = self.windows[selection]
+		if not _isLiveWindowForProcess(window, processID):
 			self._refreshWindowList()
+			play("fail")
 			return
 		try:
 			winUser.PostMessage(window, WM_CLOSE, 0, 0)
 		except OSError:
-			play("fail")
 			self._refreshWindowList()
+			play("fail")
 			return
-		play("success")
 		self._scheduleWindowListRefresh()
+		play("success")
 
-	def onOk(self, event):
+	def onOk(self, event: wx.CommandEvent) -> None:
 		selection = self.listBox.GetSelection()
-		if selection < 0 or selection >= len(self.hl):
+		if not 0 <= selection < len(self.windows):
 			return
-		window = self.hl[selection]
-		processID = _getTrackedProcessIDForWindow(window)
-		if processID is None or not _activateWindow(window, processID):
+		window, processID = self.windows[selection]
+		if not _activateWindow(window, processID):
 			beep(500, 30)
 			self._refreshWindowList()
 			return
-		global iwl
-		iwl = None
 		self.Close()
 
-	def onCancel(self, evt):
+	def onCancel(self, evt: wx.CommandEvent) -> None:
 		self.Close()
 
-	def onClose(self, evt):
-		global iwl
-		iwl = None
-		if self._refreshTimer:
+	def onClose(self, evt: wx.CloseEvent) -> None:
+		global _windowList
+		_windowList = None
+		if self._refreshTimer is not None:
 			self._refreshTimer.Stop()
 			self._refreshTimer = None
 		self.Destroy()
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
+	"""Provide gestures for window and process switching."""
+
+	# Translators: Category of this add-on's commands in Input Gestures.
 	scriptCategory = _("WindowsOfProcess ")
 
-	def __init__(self):
-		super(GlobalPlugin, self).__init__()
+	def __init__(self) -> None:
+		super().__init__()
 		path = os.path.join(os.path.dirname(__file__), "epl.txt")
-		with open(path, "r", encoding="utf-8") as f:
-			global epl
-			epl = {line.strip().lower() for line in f if line.strip()}
+		with open(path, encoding="utf-8") as processFile:
+			global _excludedProcesses
+			_excludedProcesses = {line.strip().lower() for line in processFile if line.strip()}
 
-	def script_switchWindow(self, gesture):
+	def terminate(self) -> None:
+		if _windowList is not None:
+			_windowList.Close()
+		_windowsByProcess.clear()
+		super().terminate()
+
+	@script(
+		# Translators: Description of the command to cycle through one process's windows.
+		description=_("switch between windows with the same process"),
+		gesture="kb:control+.",
+	)
+	def script_switchWindow(self, gesture: InputGesture) -> None:
 		switchWindow()
 
-	script_switchWindow.__doc__ = _("switch between windows with the same process")
-
-	def script_switchProcess(self, gesture):
+	@script(
+		# Translators: Description of the command to cycle through processes.
+		description=_("Switch windows of different process"),
+		gesture="kb:control+shift+.",
+	)
+	def script_switchProcess(self, gesture: InputGesture) -> None:
 		switchProcess()
 
-	script_switchProcess.__doc__ = _("Switch windows of different process")
-
-	def script_showWindowsList(self, gesture):
+	@script(
+		# Translators: Description of the command to open the window list.
+		description=_("Show window list"),
+		gesture="kb:control+windows+.",
+	)
+	def script_showWindowsList(self, gesture: InputGesture) -> None:
 		showWindowsList()
-
-	script_showWindowsList.__doc__ = _("Show window list")
-
-	__gestures = {
-		"kb:control+.": "switchWindow",
-		"kb:control+shift+.": "switchProcess",
-		"kb:control+windows+.": "showWindowsList",
-	}
